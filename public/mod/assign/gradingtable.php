@@ -36,6 +36,9 @@ require_once($CFG->dirroot.'/mod/assign/locallib.php');
  * @license   http://www.gnu.org/copyleft/gpl.html GNU GPL v3 or later
  */
 class assign_grading_table extends table_sql implements renderable {
+    /** @var bool Whether any filter that can reduce the listed submissions is applied. */
+    private $filtersapplied = false;
+
     /** @var assign $assignment */
     private $assignment = null;
     /** @var int $perpage */
@@ -305,6 +308,7 @@ class assign_grading_table extends table_sql implements renderable {
 
         // The filters do not make sense when there are no submissions, so do not apply them.
         if ($this->assignment->is_any_submission_plugin_enabled()) {
+            $this->filtersapplied = !empty($filter) && $filter != ASSIGN_FILTER_NONE;
             if ($filter == ASSIGN_FILTER_SUBMITTED) {
                 $where .= ' AND (s.timemodified IS NOT NULL AND
                                  s.status = :submitted) ';
@@ -352,6 +356,7 @@ class assign_grading_table extends table_sql implements renderable {
                 // Check to see if marker filter is set.
                 $markerfilter = (int)get_user_preferences('assign_markerfilter', '');
                 if (!empty($markerfilter)) {
+                    $this->filtersapplied = true;
                     $from .= 'LEFT JOIN {assign_allocated_marker} am
                                      ON u.id = am.student
                                     AND am.assignment = :assignmentid4 ';
@@ -370,6 +375,8 @@ class assign_grading_table extends table_sql implements renderable {
             $workflowstates = $this->assignment->get_marking_workflow_states_for_current_user();
             if (!empty($workflowstates)) {
                 $workflowfilter = get_user_preferences('assign_workflowfilter', '');
+                $this->filtersapplied = $this->filtersapplied || array_key_exists($workflowfilter, $workflowstates) ||
+                    $workflowfilter == ASSIGN_MARKING_WORKFLOW_STATE_NOTMARKED;
                 if ($workflowfilter == ASSIGN_MARKING_WORKFLOW_STATE_NOTMARKED) {
                     $where .= ' AND (uf.workflowstate = :workflowstate OR uf.workflowstate IS NULL OR '.
                         $DB->sql_isempty('assign_user_flags', 'workflowstate', true, true).')';
@@ -384,6 +391,8 @@ class assign_grading_table extends table_sql implements renderable {
         // Filter by grade if assignment has point or scale grading.
         $gradefilters = $this->assignment->get_grade_filters();
         if ($gradefilters) {
+            $this->filtersapplied = $this->filtersapplied ||
+                $gradefilters['greaterthanorequal']['enabled'] || $gradefilters['lessthanorequal']['enabled'];
             // Ungraded submissions are stored as -1, so exclude them from the upper bound; scales start at 1, points at 0.
             $minimumgrade = $this->assignment->get_instance()->grade < 0 ? 1 : 0;
             if ($gradefilters['greaterthanorequal']['enabled']) {
@@ -2223,6 +2232,26 @@ class assign_grading_table extends table_sql implements renderable {
         }
 
         return '';
+    }
+
+    /**
+     * Print the empty state, using a filter specific message when filters are applied.
+     *
+     * @return void
+     */
+    public function print_nothing_to_display() {
+        global $OUTPUT;
+
+        if (!$this->filtersapplied) {
+            parent::print_nothing_to_display();
+            return;
+        }
+
+        echo $this->get_dynamic_table_html_start();
+        echo $this->render_reset_button();
+        $this->print_initials_bar();
+        echo $OUTPUT->notification(get_string('nosubmissionsmatchfilters', 'mod_assign'), 'info', false);
+        echo $this->get_dynamic_table_html_end();
     }
 
     /**

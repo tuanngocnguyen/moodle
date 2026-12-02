@@ -520,6 +520,7 @@ $string['nogroupoverrides'] = 'There are currently no group overrides.';
 $string['nouseroverrides'] = 'There are currently no user overrides.';
 $string['nosavebutnext'] = 'Next';
 $string['nosubmission'] = 'Nothing has been submitted for this assignment';
+$string['nosubmissionsmatchfilters'] = 'No submissions match your filters';
 $string['nosubmissionyet'] = 'No submissions have been made yet';
 $string['noteam'] = 'Not a member of any group';
 $string['noteam_desc'] = 'This assignment requires submission in groups. You are not a member of any group, so you cannot create a submission. Please contact your teacher to be added to a group.';
