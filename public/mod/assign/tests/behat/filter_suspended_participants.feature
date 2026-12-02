@@ -31,14 +31,14 @@ Feature: In an assignment, teachers can include or exclude submissions from susp
     And I am on the "Test assignment name" Activity page logged in as teacher1
     And I navigate to "Submissions" in current page administration
     When I change window size to "large"
-    # Ensure the Advanced filters component is not available. This validates that the Suspended participants filer is
-    # not available as well since it's part of this component.
-    Then "Advanced" "button" should not exist in the ".tertiary-navigation" "css_element"
+    # The Advanced filters component also holds the grade filter, so check the Suspended participants filter directly.
+    Then "Advanced" "button" should exist in the ".tertiary-navigation" "css_element"
+    And I click on "Advanced" "button" in the ".tertiary-navigation" "css_element"
+    And "Include suspended participants" "checkbox" should not exist in the ".extrafilters .dropdown-menu" "css_element"
     And the following "permission overrides" exist:
       | capability                       | permission | role           | contextlevel | reference |
       | moodle/course:viewsuspendedusers | Allow      | editingteacher | Course       | C1        |
     And I reload the page
-    And "Advanced" "button" should exist in the ".tertiary-navigation" "css_element"
     And I click on "Advanced" "button" in the ".tertiary-navigation" "css_element"
     And "Include suspended participants" "checkbox" should exist in the ".extrafilters .dropdown-menu" "css_element"
     And the field "Include suspended participants" matches value ""
