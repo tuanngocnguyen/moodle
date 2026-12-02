@@ -343,6 +343,7 @@ $string['gradedfollowupsubmit'] = 'Graded - resubmitted';
 $string['gradedon'] = 'Graded on';
 $string['gradefiltergreaterthanorequal'] = 'Greater than or equal';
 $string['gradefilterlessthanorequal'] = 'Less than or equal';
+$string['gradefilteroutofrange'] = 'Enter a grade between 0 and {$a}.';
 $string['gradefilterrangeinvalid'] = 'The "less than or equal" grade must not be less than the "greater than or equal" grade.';
 $string['gradebelowzero'] = 'Grade must be greater than or equal to zero.';
 $string['gradebreakdown'] = 'Grade breakdown';

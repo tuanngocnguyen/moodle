@@ -26,11 +26,18 @@ import Notification from 'core/notification';
  * @license    http://www.gnu.org/copyleft/gpl.html GNU GPL v3 or later
  */
 
-prefetchStrings('mod_assign', ['gradefilterrangeinvalid']);
+const MAX_PLACEHOLDER = '__MAX__';
+
+prefetchStrings('mod_assign', ['gradefilterrangeinvalid', 'gradefilteroutofrange']);
 
 let rangeInvalidMessage = '';
+let outOfRangeMessage = '';
 getString('gradefilterrangeinvalid', 'mod_assign').then((message) => {
     rangeInvalidMessage = message;
+    return message;
+}).catch(Notification.exception);
+getString('gradefilteroutofrange', 'mod_assign', MAX_PLACEHOLDER).then((message) => {
+    outOfRangeMessage = message;
     return message;
 }).catch(Notification.exception);
 
@@ -165,8 +172,9 @@ const restoreAppliedFilters = (extraFiltersDropdown) => {
         }
     });
 
-    const lte = dropdownElement.querySelector(Selectors.gradeFilterLte);
-    lte?.setCustomValidity('');
+    dropdownElement.querySelectorAll(Selectors.gradeFilterElements).forEach((field) => {
+        setGradeFilterError(field, false);
+    });
 };
 
 /**
@@ -181,10 +189,48 @@ const getGradeFilterElements = (checkbox) => ({
 });
 
 /**
- * Ensure the 'less than or equal' grade is not less than the 'greater than or equal' grade when both filters are enabled.
+ * Show or clear the error state (red border, icon and supporting text) on a grade filter field.
+ *
+ * @param {HTMLElement} field The field to update.
+ * @param {boolean} hasError Whether the field is in error.
+ * @param {string} [message=''] The error message.
+ */
+const setGradeFilterError = (field, hasError, message = '') => {
+    const feedback = field.parentNode.querySelector('[data-region="grade-filter-error"]');
+    field.classList.toggle('is-invalid', hasError);
+    if (hasError && feedback) {
+        field.setAttribute('aria-invalid', 'true');
+        field.setAttribute('aria-describedby', feedback.id);
+    } else {
+        field.removeAttribute('aria-invalid');
+        field.removeAttribute('aria-describedby');
+    }
+    if (feedback) {
+        feedback.textContent = message;
+        feedback.classList.toggle('d-none', !hasError);
+    }
+};
+
+/**
+ * Check whether a numeric grade filter field holds a value outside its allowed range.
+ *
+ * @param {HTMLInputElement} field The grade filter value field.
+ * @returns {boolean} True if the field is enabled and its value is out of range.
+ */
+const isOutOfRange = (field) => {
+    if (field.disabled || field.tagName !== 'INPUT' || field.value === '') {
+        return false;
+    }
+    const value = Number(field.value);
+    return value < Number(field.min) || value > Number(field.max);
+};
+
+/**
+ * Validate the grade filter fields: each value must be within the allowed range, and the 'less than or equal' grade
+ * must not be less than the 'greater than or equal' grade when both filters are enabled.
  *
  * @param {DropdownDialog} extraFiltersDropdown The dropdown dialog instance.
- * @param {boolean} [report=true] Whether to report the validity to the user.
+ * @param {boolean} [report=true] Whether to move focus to the first invalid field.
  * @returns {boolean} True if valid, false otherwise.
  */
 const validateGradeFilterRange = (extraFiltersDropdown, report = true) => {
@@ -194,14 +240,23 @@ const validateGradeFilterRange = (extraFiltersDropdown, report = true) => {
     if (!gte || !lte) {
         return true;
     }
-    const isInvalid = !gte.disabled && !lte.disabled && gte.value !== '' && lte.value !== '' &&
-        Number(lte.value) < Number(gte.value);
-    // A non-empty message is needed to grade the field invalid even if the string has not loaded yet.
-    const message = isInvalid ? (rangeInvalidMessage || ' ') : '';
-    lte.setCustomValidity(message);
-    if (isInvalid) {
+    const invalidFields = [];
+    [gte, lte].forEach((field) => {
+        if (isOutOfRange(field)) {
+            setGradeFilterError(field, true, outOfRangeMessage.replace(MAX_PLACEHOLDER, field.max));
+            invalidFields.push(field);
+        } else {
+            setGradeFilterError(field, false);
+        }
+    });
+    if (!invalidFields.includes(gte) && !invalidFields.includes(lte) && !gte.disabled && !lte.disabled &&
+            gte.value !== '' && lte.value !== '' && Number(lte.value) < Number(gte.value)) {
+        setGradeFilterError(lte, true, rangeInvalidMessage);
+        invalidFields.push(lte);
+    }
+    if (invalidFields.length > 0) {
         if (report) {
-            lte.reportValidity();
+            invalidFields[0].focus();
         }
         return false;
     }
