@@ -237,7 +237,7 @@ class completion_completion extends data_object {
                 $this->timestarted = 0;
             }
 
-            $success = $this->insert();
+            $success = $this->insert_or_update_existing();
         }
 
         if ($success) {
@@ -254,5 +254,48 @@ class completion_completion extends data_object {
         }
 
         return null;
+    }
+
+    /**
+     * Insert the record, or update the existing one if a concurrent request created it first.
+     *
+     * A lock prevents duplicate inserts violating the (userid, course) unique index.
+     *
+     * @return int|bool id of the record, or false on failure.
+     */
+    private function insert_or_update_existing() {
+        global $DB;
+
+        $lockfactory = \core\lock\lock_config::get_lock_factory('core_completion');
+        $lock = $lockfactory->get_lock("coursecompletion_{$this->userid}_{$this->course}", 3);
+        if (!$lock) {
+            throw new moodle_exception('locktimeout', 'moodle');
+        }
+
+        try {
+            $existing = $DB->get_record($this->table, ['userid' => $this->userid, 'course' => $this->course]);
+            if (!$existing) {
+                return $this->insert();
+            }
+
+            $this->id = $existing->id;
+            // Never overwrite values already recorded by the other request.
+            foreach (['timeenrolled', 'timestarted', 'timecompleted'] as $field) {
+                if (!empty($existing->$field)) {
+                    $this->$field = $existing->$field;
+                }
+            }
+            return $this->update();
+        } finally {
+            if ($DB->is_transaction_started()) {
+                // The new row is invisible to other requests until the transaction commits, so keep the lock
+                // until the end of the request rather than releasing it before the commit.
+                \core_shutdown_manager::register_function(function () use ($lock) {
+                    $lock->release_if_not_released();
+                });
+            } else {
+                $lock->release();
+            }
+        }
     }
 }
