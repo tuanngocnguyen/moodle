@@ -69,6 +69,23 @@ class completion_completion extends data_object {
     /** @var float user's course grade. */
     public $gradefinal;
 
+    /** @var int|null The reaggregate flag this object was loaded or last saved with, used to detect intended changes. */
+    private $storedreaggregate = null;
+
+    /** @var array|null The lock factory, with the database and the configuration it was created for. */
+    private static ?array $lockfactory = null;
+
+    /**
+     * Constructor.
+     *
+     * @param array $params required parameters and their values for this data object
+     * @param mixed $fetch if false, do not attempt to fetch from the database, see {@see data_object::__construct()}
+     */
+    public function __construct($params = null, $fetch = true) {
+        parent::__construct($params, $fetch);
+        $this->storedreaggregate = $this->reaggregate;
+    }
+
     /**
      * Finds and returns a data_object instance based on params.
      *
@@ -116,7 +133,7 @@ class completion_completion extends data_object {
             $this->timeenrolled = $timeenrolled;
         }
 
-        return $this->_save();
+        return $this->_save(['timeenrolled' => $timeenrolled ?? time()]);
     }
 
     /**
@@ -133,17 +150,19 @@ class completion_completion extends data_object {
 
         // Set reaggregate flag
         $this->reaggregate = $timenow;
+        // This is always an intended change, even if the flag was already set to the same time. The flag may have been
+        // cleared in the database since, and it would otherwise look unchanged when saving within the same second.
+        $this->storedreaggregate = null;
+
+        if (!$timestarted) {
+            $timestarted = $timenow;
+        }
 
         if (!$this->timestarted) {
-
-            if (!$timestarted) {
-                $timestarted = $timenow;
-            }
-
             $this->timestarted = $timestarted;
         }
 
-        return $this->_save();
+        return $this->_save(['timestarted' => $timestarted]);
     }
 
     /**
@@ -156,8 +175,6 @@ class completion_completion extends data_object {
      * @return  int|null id of completion record on successful update.
      */
     public function mark_complete($timecomplete = null) {
-        global $USER;
-
         // Never change a completion time.
         if ($this->timecompleted) {
             return null;
@@ -170,11 +187,15 @@ class completion_completion extends data_object {
 
         // Set time complete.
         $this->timecompleted = $timecomplete;
-        // Save record.
-        if ($result = $this->_save()) {
-            $data = $this->get_record_data();
-            \core\event\course_completed::create_from_completion($data)->trigger();
+        // Save record. Nothing is returned if another request has already completed the course.
+        $result = $this->_save(['timecompleted' => $timecomplete]);
+
+        if (!$result) {
+            return null;
         }
+
+        $data = $this->get_record_data();
+        \core\event\course_completed::create_from_completion($data)->trigger();
 
         // Notify user.
         $course = get_course($data->course);
@@ -215,16 +236,78 @@ class completion_completion extends data_object {
      * Save course completion status
      *
      * This method creates a course_completions record if none exists
-     * @access  private
-     * @return  int|null id of completion record on successful update.
+     *
+     * @param array $newtimes The times being set by this save, indexed by field name.
+     * @return int|null id of completion record on successful update, null if there was nothing to update.
      */
-    private function _save() {
+    private function _save(array $newtimes = []) {
+        global $DB;
+
+        if (isset($this->id) && empty($this->id)) {
+            // An id which is set but empty is not valid, and update() reports it.
+            $this->update();
+            return null;
+        }
+
+        // Every save is serialised and applied to the current record, as concurrent requests may hold outdated data.
+        $lock = $this->get_lock();
+        try {
+            // Within a transaction the record is never read from a read replica, which may be outdated.
+            $transaction = $DB->start_delegated_transaction();
+            try {
+                $existing = $DB->get_record($this->table, ['userid' => $this->userid, 'course' => $this->course]);
+                $result = $this->save_record($existing, $newtimes);
+                $transaction->allow_commit();
+            } catch (\Throwable $e) {
+                $transaction->rollback($e);
+            }
+            return $result;
+        } finally {
+            $lock?->release();
+        }
+    }
+
+    /**
+     * Store this object, given the record which is currently in the database.
+     *
+     * @param stdClass|false $existing The current course_completions record, false if there is none.
+     * @param array $newtimes The times being set by this save, indexed by field name.
+     * @return int|null id of completion record on successful update, null if there was nothing to update.
+     */
+    private function save_record(stdClass|false $existing, array $newtimes): ?int {
+        global $DB;
+
+        if ($existing) {
+            if ($this->adopt_completed_record($existing, $newtimes)) {
+                return null;
+            }
+            // Update the current record, without losing anything another request has stored.
+            $this->merge_existing_record($existing);
+        } else {
+            // There is no record (any longer), so it has to be created.
+            if (!empty($this->id)) {
+                // The record was deleted after this object was loaded, so the data which came from it must not be restored.
+                $this->timeenrolled = $newtimes['timeenrolled'] ?? null;
+                $this->timestarted = $newtimes['timestarted'] ?? null;
+                $this->timecompleted = $newtimes['timecompleted'] ?? null;
+                if ((int) $this->reaggregate === (int) $this->storedreaggregate) {
+                    $this->reaggregate = 0;
+                }
+            }
+            $this->id = null;
+        }
+
         if ($this->timeenrolled === null) {
             $this->timeenrolled = 0;
         }
 
+        // Make sure timestarted is not null, the existing record may not have been started either.
+        if (!$this->timestarted) {
+            $this->timestarted = 0;
+        }
+
         // Save record
-        if (isset($this->id)) {
+        if ($existing) {
             $success = $this->update();
         } else {
             // Make sure reaggregate field is not null
@@ -232,27 +315,118 @@ class completion_completion extends data_object {
                 $this->reaggregate = 0;
             }
 
-            // Make sure timestarted is not null
-            if (!$this->timestarted) {
-                $this->timestarted = 0;
+            try {
+                $success = $this->insert();
+            } catch (dml_write_exception $e) {
+                // Another request may still have created the record, if the lock could not be obtained or was released
+                // before an outer transaction was committed. In that case the record is updated instead.
+                $existing = $DB->get_record($this->table, ['userid' => $this->userid, 'course' => $this->course]);
+                if (!$existing) {
+                    throw $e;
+                }
+                if ($this->adopt_completed_record($existing, $newtimes)) {
+                    return null;
+                }
+                $this->merge_existing_record($existing);
+                $success = $this->update();
             }
-
-            $success = $this->insert();
         }
 
-        if ($success) {
-            // Update the cached record.
-            $cache = cache::make('core', 'coursecompletion');
-            $data = $this->get_record_data();
-            $key = $data->userid . '_' . $data->course;
-            $cache->set($key, ['value' => $data]);
-
-            // Purge the per-request progress cache so this course completion change is seen immediately.
-            \cache::make_from_params(\cache_store::MODE_REQUEST, 'core', 'course_progress')->purge();
-
-            return $this->id;
+        if (!$success) {
+            return null;
         }
 
-        return null;
+        $this->storedreaggregate = $this->reaggregate;
+        // The cache is updated before the lock is released, so that concurrent saves update it in the same order.
+        $this->update_cache();
+
+        return $this->id;
+    }
+
+    /**
+     * Adopt the stored record if this save is completing a course which another request has already completed.
+     *
+     * @param stdClass $existing The current course_completions record.
+     * @param array $newtimes The times being set by this save, indexed by field name.
+     * @return bool Whether the stored record was adopted, in which case there is nothing left to save.
+     */
+    private function adopt_completed_record(stdClass $existing, array $newtimes): bool {
+        if (empty($newtimes['timecompleted']) || empty($existing->timecompleted)) {
+            return false;
+        }
+
+        self::set_properties($this, $existing);
+        $this->storedreaggregate = $this->reaggregate;
+        $this->update_cache();
+        return true;
+    }
+
+    /**
+     * Get the lock used to serialise writes of the course completion record for this user and course.
+     *
+     * Completion must keep working when the lock can not be obtained, so the save is not blocked in that case.
+     *
+     * @return \core\lock\lock|null The lock, null if it could not be obtained in time.
+     */
+    private function get_lock(): ?\core\lock\lock {
+        global $CFG, $DB;
+
+        // Lock factories are never freed, as they register a shutdown function. Reuse it, as cron may save many completions.
+        $config = $CFG->lock_factory ?? 'auto';
+        if (self::$lockfactory === null || self::$lockfactory['db'] !== $DB || self::$lockfactory['config'] !== $config) {
+            self::$lockfactory = [
+                'db' => $DB,
+                'config' => $config,
+                'factory' => \core\lock\lock_config::get_lock_factory('core_completion'),
+            ];
+        }
+        $lockfactory = self::$lockfactory['factory'];
+        $resource = "course_completion_{$this->userid}_{$this->course}";
+        // Within a transaction, the request holding the lock may itself be waiting for a row written by this transaction.
+        // That can only be resolved by giving up on the lock, so do not wait for long.
+        $timeout = $DB->is_transaction_started() ? 1 : 10;
+        $lock = $lockfactory->get_lock($resource, $timeout);
+        if (!$lock) {
+            debugging("Could not obtain the lock '{$resource}', saving the course completion without it.", DEBUG_DEVELOPER);
+            return null;
+        }
+
+        return $lock;
+    }
+
+    /**
+     * Adopt the record which is currently stored, so that saving this object updates it without losing its data.
+     *
+     * Times that are already set in the existing record are never changed, and the reaggregate flag of the
+     * existing record is kept unless it was changed in this object.
+     *
+     * @param stdClass $existing The current course_completions record.
+     */
+    private function merge_existing_record(stdClass $existing): void {
+        $this->id = $existing->id;
+
+        foreach (['timeenrolled', 'timestarted', 'timecompleted'] as $field) {
+            if (!empty($existing->$field)) {
+                $this->$field = $existing->$field;
+            }
+        }
+
+        if ((int) $this->reaggregate === (int) $this->storedreaggregate) {
+            $this->reaggregate = $existing->reaggregate;
+        }
+    }
+
+    /**
+     * Store this record in the course completion cache, and reset the cached course progress.
+     */
+    private function update_cache(): void {
+        // Update the cached record.
+        $cache = cache::make('core', 'coursecompletion');
+        $data = $this->get_record_data();
+        $key = $data->userid . '_' . $data->course;
+        $cache->set($key, ['value' => $data]);
+
+        // Purge the per-request progress cache so this course completion change is seen immediately.
+        \cache::make_from_params(\cache_store::MODE_REQUEST, 'core', 'course_progress')->purge();
     }
 }

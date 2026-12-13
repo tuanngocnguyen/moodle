@@ -2017,6 +2017,333 @@ final class completionlib_test extends advanced_testcase {
     }
 
     /**
+     * Test that saving does not fail when another request created the record after this object was loaded.
+     */
+    public function test_save_concurrent_insert(): void {
+        global $DB;
+        $this->resetAfterTest();
+
+        $course = $this->getDataGenerator()->create_course(['enablecompletion' => 1]);
+        $student1 = $this->getDataGenerator()->create_and_enrol($course);
+        $student2 = $this->getDataGenerator()->create_and_enrol($course);
+
+        // Both objects are loaded before the record exists, as it happens with two concurrent requests.
+        $cc = ['course' => $course->id, 'userid' => $student1->id];
+        $first = new completion_completion($cc);
+        $second = new completion_completion($cc);
+
+        $firstid = $first->mark_inprogress(1000);
+        $secondid = $second->mark_inprogress(2000);
+
+        $this->assertNotEmpty($firstid);
+        $this->assertEquals($firstid, $secondid);
+        $records = $DB->get_records('course_completions', ['course' => $course->id, 'userid' => $student1->id]);
+        $this->assertCount(1, $records);
+        // The time started must never change once set.
+        $this->assertEquals(1000, reset($records)->timestarted);
+        $this->assertEquals(1000, $second->timestarted);
+        // The cached value must be the stored record.
+        $cached = completion_completion::fetch($cc);
+        $this->assertEquals($firstid, $cached->id);
+        $this->assertEquals(1000, $cached->timestarted);
+
+        // The data stored by the other request must be kept when it sets different fields.
+        $cc = ['course' => $course->id, 'userid' => $student2->id];
+        $first = new completion_completion($cc);
+        $second = new completion_completion($cc);
+
+        $firstid = $first->mark_enrolled(3000);
+        $secondid = $second->mark_inprogress(4000);
+
+        $this->assertEquals($firstid, $secondid);
+        $records = $DB->get_records('course_completions', ['course' => $course->id, 'userid' => $student2->id]);
+        $this->assertCount(1, $records);
+        $this->assertEquals(3000, reset($records)->timeenrolled);
+        $this->assertEquals(4000, reset($records)->timestarted);
+    }
+
+    /**
+     * Test that saving an object holding outdated data does not undo what another request stored in the meantime.
+     */
+    public function test_save_outdated_object(): void {
+        global $DB;
+        $this->resetAfterTest();
+        $this->setAdminUser();
+
+        $course = $this->getDataGenerator()->create_course(['enablecompletion' => 1]);
+        $student = $this->getDataGenerator()->create_and_enrol($course);
+        $cc = ['course' => $course->id, 'userid' => $student->id];
+
+        $completionid = (new completion_completion($cc))->mark_inprogress(1000);
+
+        // Both objects are loaded before the course is completed, as it happens with two concurrent requests.
+        $outdated = new completion_completion($cc);
+        $other = new completion_completion($cc);
+        $this->redirectMessages();
+        $this->assertEquals($completionid, $other->mark_complete(2000));
+
+        // The course must stay completed when the outdated object is saved.
+        $this->assertEquals($completionid, $outdated->mark_inprogress(3000));
+        $record = $DB->get_record('course_completions', $cc, '*', MUST_EXIST);
+        $this->assertEquals(1000, $record->timestarted);
+        $this->assertEquals(2000, $record->timecompleted);
+        $this->assertGreaterThan(0, $record->reaggregate);
+        $this->assertEquals(2000, $outdated->timecompleted);
+        $this->assertEquals(2000, completion_completion::fetch($cc)->timecompleted);
+
+        // The reaggregate flag must not be set again by an object that did not change it.
+        $outdated = new completion_completion($cc);
+        $this->assertGreaterThan(0, $outdated->reaggregate);
+        $DB->set_field('course_completions', 'reaggregate', 0, ['id' => $completionid]);
+        $this->assertEquals($completionid, $outdated->mark_enrolled());
+        $this->assertEquals(0, $DB->get_field('course_completions', 'reaggregate', ['id' => $completionid]));
+
+        // But it must be set by an object that did.
+        $this->assertEquals($completionid, $outdated->mark_inprogress());
+        $this->assertGreaterThan(0, $DB->get_field('course_completions', 'reaggregate', ['id' => $completionid]));
+    }
+
+    /**
+     * Test that the reaggregate flag is set again when it was cleared by an aggregation within the same second.
+     */
+    public function test_mark_inprogress_reaggregate_same_second(): void {
+        global $DB;
+        $this->resetAfterTest();
+
+        $course = $this->getDataGenerator()->create_course(['enablecompletion' => 1]);
+        $student = $this->getDataGenerator()->create_and_enrol($course);
+        $cc = ['course' => $course->id, 'userid' => $student->id];
+
+        // A first criterion is completed.
+        $completionid = (new completion_completion($cc))->mark_inprogress();
+
+        // The aggregation clears the flag in the database only, so the cached record still holds it.
+        $DB->set_field('course_completions', 'reaggregate', 0, ['id' => $completionid]);
+        $completion = new completion_completion($cc);
+        $this->assertGreaterThan(0, $completion->reaggregate);
+
+        // A second criterion is completed straight away, usually setting the flag to the very same time.
+        $this->assertEquals($completionid, $completion->mark_inprogress());
+        $this->assertGreaterThan(0, $DB->get_field('course_completions', 'reaggregate', ['id' => $completionid]));
+    }
+
+    /**
+     * Test that a completion is stored when the record was deleted after the object was loaded.
+     */
+    public function test_mark_complete_deleted_record(): void {
+        global $DB;
+        $this->resetAfterTest();
+        $this->setAdminUser();
+
+        $course = $this->getDataGenerator()->create_course(['enablecompletion' => 1]);
+        $student = $this->getDataGenerator()->create_and_enrol($course);
+        $cc = ['course' => $course->id, 'userid' => $student->id];
+
+        $oldid = (new completion_completion($cc))->mark_inprogress(1000);
+        $completion = new completion_completion($cc);
+        $this->assertEquals($oldid, $completion->id);
+        $DB->delete_records('course_completions', ['id' => $oldid]);
+
+        $eventsink = $this->redirectEvents();
+        $this->redirectMessages();
+        $newid = $completion->mark_complete(2000);
+        $events = array_filter($eventsink->get_events(), fn($event) => $event instanceof \core\event\course_completed);
+        $eventsink->close();
+
+        // The completion which is announced must exist.
+        $this->assertNotEmpty($newid);
+        $record = $DB->get_record('course_completions', $cc, '*', MUST_EXIST);
+        $this->assertEquals($newid, $record->id);
+        $this->assertEquals(2000, $record->timecompleted);
+        $this->assertEquals(0, $record->timestarted);
+        $this->assertCount(1, $events);
+        $this->assertEquals($newid, reset($events)->objectid);
+    }
+
+    /**
+     * Test that saving an object does not restore the data of a record which was deleted after it was loaded.
+     */
+    public function test_save_deleted_record(): void {
+        global $DB;
+        $this->resetAfterTest();
+        $this->setAdminUser();
+        $this->redirectMessages();
+
+        $course = $this->getDataGenerator()->create_course(['enablecompletion' => 1]);
+        $student = $this->getDataGenerator()->create_and_enrol($course);
+        $cc = ['course' => $course->id, 'userid' => $student->id];
+
+        (new completion_completion($cc))->mark_enrolled(500);
+        (new completion_completion($cc))->mark_inprogress(1000);
+        (new completion_completion($cc))->mark_complete(2000);
+        $completion = new completion_completion($cc);
+        $this->assertEquals(2000, $completion->timecompleted);
+        $DB->delete_records('course_completions', $cc);
+
+        $newid = $completion->mark_inprogress(3000);
+
+        $record = $DB->get_record('course_completions', $cc, '*', MUST_EXIST);
+        $this->assertEquals($newid, $record->id);
+        $this->assertEquals(0, $record->timeenrolled);
+        $this->assertEquals(3000, $record->timestarted);
+        $this->assertNull($record->timecompleted);
+        $this->assertGreaterThan(0, $record->reaggregate);
+    }
+
+    /**
+     * Test that the course is not completed again when the insert fails as another request has just completed it.
+     */
+    public function test_mark_complete_failed_insert(): void {
+        global $CFG, $DB;
+        $this->resetAfterTest();
+        $this->setAdminUser();
+
+        $course = $this->getDataGenerator()->create_course(['enablecompletion' => 1]);
+        $student = $this->getDataGenerator()->create_and_enrol($course);
+        $cc = ['course' => $course->id, 'userid' => $student->id];
+        $completion = new completion_completion($cc);
+        $stored = (object) ($cc + ['id' => 123, 'timeenrolled' => 0, 'timestarted' => 1000, 'timecompleted' => 2000,
+            'reaggregate' => 0]);
+
+        $eventsink = $this->redirectEvents();
+        $messagesink = $this->redirectMessages();
+
+        // The lock is not relevant here, and must not use the mocked database.
+        $CFG->lock_factory = '\\core\\lock\\file_lock_factory';
+
+        // The record of the other request only becomes visible once the insert has failed.
+        $realdb = $DB;
+        $DB = $this->createMock(get_class($realdb));
+        $DB->method('start_delegated_transaction')->willReturn($this->createMock(moodle_transaction::class));
+        $DB->method('get_record')->willReturnOnConsecutiveCalls(false, $stored);
+        $DB->expects($this->once())->method('insert_record')->willThrowException(new dml_write_exception('Duplicate'));
+        $DB->expects($this->never())->method('update_record');
+        try {
+            $result = $completion->mark_complete(3000);
+        } finally {
+            $DB = $realdb;
+        }
+
+        $this->assertNull($result);
+        $this->assertEquals(2000, $completion->timecompleted);
+        $this->assertCount(0, $eventsink->get_events());
+        $this->assertCount(0, $messagesink->get_messages());
+    }
+
+    /**
+     * Test saving an object loaded before another request stored an enrolment which is not started yet.
+     */
+    public function test_save_existing_record_not_started(): void {
+        global $DB;
+        $this->resetAfterTest();
+        $this->setAdminUser();
+        $this->redirectMessages();
+
+        $course = $this->getDataGenerator()->create_course(['enablecompletion' => 1]);
+        foreach (['mark_complete', 'mark_enrolled'] as $method) {
+            $student = $this->getDataGenerator()->create_and_enrol($course);
+            $cc = ['course' => $course->id, 'userid' => $student->id];
+            $DB->delete_records('course_completions', $cc);
+            cache::make('core', 'coursecompletion')->purge();
+
+            $first = new completion_completion($cc);
+            $second = new completion_completion($cc);
+            $this->assertNull($second->timestarted);
+
+            $id = $first->mark_enrolled(1000);
+            $this->assertEquals($id, $second->$method(2000), $method);
+
+            $record = $DB->get_record('course_completions', $cc, '*', MUST_EXIST);
+            $this->assertEquals(1000, $record->timeenrolled);
+            $this->assertEquals(0, $record->timestarted);
+            $this->assertEquals($method === 'mark_complete' ? 2000 : null, $record->timecompleted);
+        }
+    }
+
+    /**
+     * Test that saving many completions does not register a shutdown function for each of them.
+     */
+    public function test_save_reuses_lock_factory(): void {
+        $this->resetAfterTest();
+
+        $course = $this->getDataGenerator()->create_course(['enablecompletion' => 1]);
+        $student = $this->getDataGenerator()->create_and_enrol($course);
+        $completion = new completion_completion(['course' => $course->id, 'userid' => $student->id]);
+        $callbacks = new ReflectionProperty(\core\shutdown_manager::class, 'callbacks');
+
+        $completion->mark_inprogress(1000);
+        $expected = count($callbacks->getValue());
+        $completion->mark_inprogress(1000);
+        $completion->mark_enrolled(1000);
+        $this->assertCount($expected, $callbacks->getValue());
+    }
+
+    /**
+     * Test that a course is only completed once when the same completion is marked as complete concurrently.
+     *
+     * @param bool $recordexists Whether the course completion record exists before the objects are loaded.
+     */
+    #[\PHPUnit\Framework\Attributes\DataProvider('mark_complete_concurrent_provider')]
+    public function test_mark_complete_concurrent(bool $recordexists): void {
+        global $DB;
+        $this->resetAfterTest();
+        $this->setAdminUser();
+
+        $course = $this->getDataGenerator()->create_course(['enablecompletion' => 1]);
+        $student = $this->getDataGenerator()->create_and_enrol($course);
+        $cc = ['course' => $course->id, 'userid' => $student->id];
+
+        if ($recordexists) {
+            (new completion_completion($cc))->mark_inprogress(1000);
+        }
+
+        // Both objects are loaded before the course is completed, as it happens with two concurrent requests.
+        $first = new completion_completion($cc);
+        $second = new completion_completion($cc);
+
+        $eventsink = $this->redirectEvents();
+        $messagesink = $this->redirectMessages();
+        $firstid = $first->mark_complete(2000);
+        $secondid = $second->mark_complete(3000);
+        $events = array_filter($eventsink->get_events(), fn($event) => $event instanceof \core\event\course_completed);
+        $messages = $messagesink->get_messages();
+        $eventsink->close();
+        $messagesink->close();
+
+        $this->assertNotEmpty($firstid);
+        $this->assertNull($secondid);
+
+        $records = $DB->get_records('course_completions', $cc);
+        $this->assertCount(1, $records);
+        $record = reset($records);
+        $this->assertEquals($firstid, $record->id);
+        $this->assertEquals(2000, $record->timecompleted);
+        if ($recordexists) {
+            $this->assertEquals(1000, $record->timestarted);
+        }
+        // The second object must reflect the stored completion.
+        $this->assertEquals($firstid, $second->id);
+        $this->assertEquals(2000, $second->timecompleted);
+
+        // The course is completed, and the user notified, only once.
+        $this->assertCount(1, $events);
+        $this->assertCount(1, $messages);
+        $this->assertEquals('coursecompleted', reset($messages)->eventtype);
+    }
+
+    /**
+     * Data provider for test_mark_complete_concurrent().
+     *
+     * @return array[]
+     */
+    public static function mark_complete_concurrent_provider(): array {
+        return [
+            'Record does not exist yet' => [false],
+            'Record already exists' => [true],
+        ];
+    }
+
+    /**
      * Test for completion_criteria_completion::mark_complete().
      */
     public function test_criteria_mark_complete(): void {
